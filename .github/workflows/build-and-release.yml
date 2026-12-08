@@ -130,6 +130,20 @@ jobs:
           )
           PY
 
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          # A failed earlier run leaves an unpublished draft for the same version.
+          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+            --draft --target "$(git rev-parse HEAD)" --title "QUIK v${VERSION_NAME}" --notes ""
+
       - name: Validate Gradle Wrapper
         uses: gradle/actions/wrapper-validation@v3
 
@@ -156,13 +170,13 @@ jobs:
           find . -name '*.apk' -type f -exec sha256sum {} \; > checksums.txt
           echo "checksums_path=checksums.txt" >> "$GITHUB_OUTPUT"
 
-      - name: Upload all build outputs
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-artifacts
-          path: |
-            ${{ steps.release_artifact.outputs.apk_release_path }}
-            ${{ steps.checksums.outputs.checksums_path }}
+      - name: Upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ steps.version.outputs.tag_name }}" -R "$GITHUB_REPOSITORY" \
+            "${{ steps.release_artifact.outputs.apk_release_path }}" \
+            "${{ steps.checksums.outputs.checksums_path }}" --clobber
 
   generate_release_notes:
     needs: build
@@ -199,26 +213,26 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Download build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: build-artifacts
-          path: downloaded/
-
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.build.outputs.tag_name }}
-          name: QUIK v${{ needs.build.outputs.version_name }}
-          draft: ${{ inputs.publish_release != true }}
-          prerelease: ${{ inputs.prerelease }}
-          body: ${{ steps.clean_notes.outputs.clean_notes }}
-          files: |
-            downloaded/**/*.apk
-            downloaded/*.txt
-          fail_on_unmatched_files: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag_name }}
+          PUBLISH: ${{ inputs.publish_release }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          assets=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          printf '%s\n' "$assets"
+          test "$(printf '%s\n' "$assets" | grep -c '\.apk$')" -eq 1
+          test "$(printf '%s\n' "$assets" | grep -cx 'checksums\.txt')" -eq 1
+          args=(--notes-file sanitized_notes.txt "--prerelease=${PRERELEASE}")
+          if [ "$PUBLISH" = "true" ]; then
+            args+=(--draft=false)
+            if [ "$PRERELEASE" != "true" ]; then
+              args+=(--latest)
+            fi
+          fi
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" "${args[@]}"
 
       - name: Cleanup signing key
         if: always()
