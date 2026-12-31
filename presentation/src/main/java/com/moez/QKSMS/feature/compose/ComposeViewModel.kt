@@ -1435,4 +1435,9 @@ class ComposeViewModel @Inject constructor(
             .subscribe()
     }
 
+    fun recordAudioCloseRecording() {
+        bluetoothMicManager?.close()
+        FileUtils.deleteFile(MediaRecorderManager.stopRecording())
+    }
+
 }
