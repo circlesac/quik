@@ -22,6 +22,7 @@ import android.app.role.RoleManager
 import android.content.ContentProvider
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.pm.PackageManager
 import android.content.UriMatcher
 import android.database.Cursor
 import android.database.MatrixCursor
@@ -59,6 +60,9 @@ import javax.inject.Inject
  *   adb shell content delete --uri content://dev.octoshrimpy.quik.adb/sms/137 \
  *       --where "fingerprint=<full SHA-256>"
  *
+ *   # mark the conversation of one system SMS read or unread, by content id
+ *   adb shell content update --uri content://dev.octoshrimpy.quik.adb/sms/137 --bind read:i:1
+ *
  *   # mark read/unread, or archive/unarchive the message's thread (either or both binds)
  *   adb shell content update --uri content://dev.octoshrimpy.quik.adb/messages/137 --bind read:i:1
  *   adb shell content update --uri content://dev.octoshrimpy.quik.adb/messages/137 --bind archived:i:1
@@ -69,15 +73,17 @@ import javax.inject.Inject
  * Security: the provider is exported (the `shell` uid lives in a different process, so adb can only
  * reach it when exported), which means any installed app could otherwise call it with no SMS
  * permission of its own. To prevent that, every call is gated **fail-closed** by the caller's uid —
- * kernel-supplied via Binder, so it cannot be spoofed. Only two callers are allowed:
+ * kernel-supplied via Binder, so it cannot be spoofed. Only these callers are allowed:
  *
  *   - QUIK itself (same uid).
  *   - The `shell` uid, so `adb` works (adb is already gated by USB debugging + an authorized host).
+ *   - An app in [BridgeCallers.TRUSTED], checked by package name and signing certificate (Android
+ *     9+). This is Binder Dev, which agents drive over its own paired, per-agent-consented WSS
+ *     protocol on phones where USB debugging stays off.
  *
- * Every other caller is rejected with SecurityException. This is an adb-only bridge by design — it
- * is deliberately not exposed to other apps; on-device automation belongs inside QUIK as a feature,
- * not behind an app-facing provider. There is no URL token either — a query-parameter token leaks
- * into logcat/dumpsys, and the uid gate is stronger and uniform across read/send/delete/mark.
+ * Every other caller is rejected with SecurityException. There is no URL token either — a
+ * query-parameter token leaks into logcat/dumpsys, and the uid gate is stronger and uniform across
+ * read/send/delete/mark.
  */
 class AdbMessagesProvider : ContentProvider() {
 
@@ -109,15 +115,23 @@ class AdbMessagesProvider : ContentProvider() {
     }
 
     /**
-     * Fail-closed caller gate: only QUIK itself and the shell uid (for adb, itself gated by USB
-     * debugging) may call in. Uses Binder.getCallingUid(), which the kernel supplies and a caller
-     * cannot forge. This is an adb-only bridge — it is deliberately not opened to other apps.
+     * Fail-closed caller gate: QUIK itself, the shell uid (for adb, itself gated by USB debugging)
+     * and the signature-checked apps in [BridgeCallers] may call in. Uses Binder.getCallingUid(),
+     * which the kernel supplies and a caller cannot forge.
      */
     private fun enforceCaller() {
         val uid = Binder.getCallingUid()
-        if (uid != Process.myUid() && uid != Process.SHELL_UID) {
-            Timber.w("adb bridge: rejected caller uid=$uid")
-            throw SecurityException("adb bridge: only QUIK and adb (shell) may call; caller uid=$uid")
+        if (uid == Process.myUid() || uid == Process.SHELL_UID || isTrustedApp(uid)) return
+        Timber.w("adb bridge: rejected caller uid=$uid")
+        throw SecurityException("adb bridge: caller is not QUIK, adb or a trusted app; caller uid=$uid")
+    }
+
+    private fun isTrustedApp(uid: Int): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val packages = requireNotNull(context).packageManager
+        // The caller of this provider is visible to QUIK, so its packages can be read without <queries>.
+        return BridgeCallers.isTrusted(packages.getPackagesForUid(uid)) { name, digest ->
+            packages.hasSigningCertificate(name, digest, PackageManager.CERT_INPUT_SHA256)
         }
     }
 
@@ -265,6 +279,7 @@ class AdbMessagesProvider : ContentProvider() {
 
         val read = values?.getAsInteger("read")
         val archived = values?.getAsInteger("archived")
+        if (matcher.match(uri) == SMS_ID) return markSystemSmsRead(uri, read, archived)
         if (read == null && archived == null)
             throw IllegalArgumentException("update supports the 'read' and/or 'archived' flag")
 
@@ -287,6 +302,20 @@ class AdbMessagesProvider : ContentProvider() {
         }
         conversationRepo.updateConversations(threadIds)
         return ids.size
+    }
+
+    /** Marks the conversation of one system SMS, addressed by its content id, read or unread. */
+    private fun markSystemSmsRead(uri: Uri, read: Int?, archived: Int?): Int {
+        require(uri.query == null) { "update query parameters are not supported" }
+        require(read != null && archived == null) { "/sms/{contentId} supports only the 'read' flag" }
+        val contentId = ContentUris.parseId(uri)
+        require(contentId > 0) { "SMS content id must be positive" }
+        check(isDefaultSmsApp()) { "QUIK must be the default SMS app before marking messages" }
+
+        val threadId = readSystemSms(contentId)?.threadId ?: return 0
+        if (read != 0) messageRepo.markRead(listOf(threadId)) else messageRepo.markUnread(listOf(threadId))
+        conversationRepo.updateConversations(listOf(threadId))
+        return 1
     }
 
     override fun getType(uri: Uri): String? = when (matcher.match(uri)) {
