@@ -287,10 +287,8 @@ class AdbMessagesProvider : ContentProvider() {
     }
 
     /**
-     * Deletes one system message and every copy QUIK keeps of it, then checks that all are gone. QUIK
-     * may have no copy (a message stored before QUIK became the default SMS app and never synced) or
-     * more than one; the fingerprint guards the system row, so neither blocks the delete. Throws when
-     * the system row survives, so a refused delete is not reported as "already gone".
+     * Deletes one system message and QUIK's own copy of it, then checks that both are gone. Returns 0
+     * without deleting when QUIK has no single local copy or the system provider deletes nothing.
      */
     private fun deleteVerified(
         threadId: Long,
@@ -298,14 +296,13 @@ class AdbMessagesProvider : ContentProvider() {
         isLocal: (Message) -> Boolean,
         systemGone: () -> Boolean
     ): Int {
-        val locals = messageRepo.getMessagesSync(threadId).filter(isLocal).map { it.id }
-        requireNotNull(context).contentResolver.delete(systemUri, null, null)
-        check(systemGone()) { "message deletion could not be verified" }
+        val local = messageRepo.getMessagesSync(threadId).singleOrNull(isLocal) ?: return 0
+        if (requireNotNull(context).contentResolver.delete(systemUri, null, null) != 1) return 0
 
-        if (locals.isNotEmpty()) messageRepo.deleteMessages(locals)
+        messageRepo.deleteMessages(listOf(local.id))
         conversationRepo.updateConversations(listOf(threadId))
 
-        check(locals.all { id -> messageRepo.getMessage(id) == null }) {
+        check(systemGone() && messageRepo.getMessage(local.id) == null) {
             "message deletion could not be verified"
         }
         return 1
