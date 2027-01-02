@@ -67,6 +67,10 @@ import javax.inject.Inject
  *   adb shell content delete --uri content://dev.octoshrimpy.quik.adb/mms/2922 \
  *       --where "fingerprint=<full SHA-256>"
  *
+ *   # delete one unchanged chat (RCS) message from Samsung's content://im/chat by id and Binder fingerprint
+ *   adb shell content delete --uri content://dev.octoshrimpy.quik.adb/rcs/5120 \
+ *       --where "fingerprint=<full SHA-256>"
+ *
  *   # mark the conversation of one system SMS read or unread, by content id
  *   adb shell content update --uri content://dev.octoshrimpy.quik.adb/sms/137 --bind read:i:1
  *
@@ -105,6 +109,7 @@ class AdbMessagesProvider : ContentProvider() {
             addURI(authority, "messages/#", MESSAGE_ID)
             addURI(authority, "sms/#", SMS_ID)
             addURI(authority, "mms/#", MMS_ID)
+            addURI(authority, "rcs/#", RCS_ID)
             addURI(authority, "conversations", CONVERSATIONS)
         }
     }
@@ -247,8 +252,8 @@ class AdbMessagesProvider : ContentProvider() {
         enforceCaller()
 
         val kind = matcher.match(uri)
-        require(kind == SMS_ID || kind == MMS_ID) {
-            "delete only supports one guarded system message at /sms/{contentId} or /mms/{contentId}"
+        require(kind == SMS_ID || kind == MMS_ID || kind == RCS_ID) {
+            "delete only supports one guarded system message at /sms/{contentId}, /mms/{contentId} or /rcs/{contentId}"
         }
         require(uri.query == null) { "delete query parameters are not supported" }
         val contentId = ContentUris.parseId(uri)
@@ -259,8 +264,28 @@ class AdbMessagesProvider : ContentProvider() {
             "QUIK must be the default SMS app before deletion"
         }
 
-        return if (kind == SMS_ID) deleteSms(contentId, expectedFingerprint)
-        else deleteMms(contentId, expectedFingerprint)
+        return when (kind) {
+            SMS_ID -> deleteSms(contentId, expectedFingerprint)
+            MMS_ID -> deleteMms(contentId, expectedFingerprint)
+            else -> deleteRcs(contentId, expectedFingerprint)
+        }
+    }
+
+    /**
+     * Deletes one chat (RCS) message from Samsung One UI's telephony provider (`content://im/chat`). Only the
+     * default SMS app may write it: the provider checks the WRITE_SMS app op, which Android grants to that role.
+     * QUIK keeps no copy of chat messages, so only the system row is deleted and checked.
+     */
+    private fun deleteRcs(contentId: Long, expectedFingerprint: String): Int {
+        val live = readSystemRcs(contentId) ?: return 0
+        if (!sameFingerprint(RcsDeleteGuard.fingerprint(live), expectedFingerprint)) {
+            throw SecurityException("chat message changed since it was read")
+        }
+        val resolver = requireNotNull(context).contentResolver
+        if (resolver.delete(ContentUris.withAppendedId(RCS_CHAT, contentId), null, null) != 1) return 0
+        check(readSystemRcs(contentId) == null) { "message deletion could not be verified" }
+        Timber.v("adb bridge: deleted one guarded chat message")
+        return 1
     }
 
     private fun deleteSms(contentId: Long, expectedFingerprint: String): Int {
@@ -369,7 +394,7 @@ class AdbMessagesProvider : ContentProvider() {
 
     override fun getType(uri: Uri): String? = when (matcher.match(uri)) {
         MESSAGES, CONVERSATIONS -> "vnd.android.cursor.dir/vnd.$authority.item"
-        MESSAGE_ID, SMS_ID, MMS_ID -> "vnd.android.cursor.item/vnd.$authority.item"
+        MESSAGE_ID, SMS_ID, MMS_ID, RCS_ID -> "vnd.android.cursor.item/vnd.$authority.item"
         else -> null
     }
 
@@ -396,6 +421,37 @@ class AdbMessagesProvider : ContentProvider() {
                 type = it.nullableLong(Sms.TYPE)
             )
             check(!it.moveToNext()) { "system SMS id matched more than one row" }
+            return record
+        }
+    }
+
+    /** One `content://im/chat` row, or null when it is gone or the phone has no Samsung chat provider. */
+    private fun readSystemRcs(contentId: Long): RcsFingerprintRecord? {
+        val resolver = requireNotNull(context).contentResolver
+        if (requireNotNull(context).packageManager.resolveContentProvider(RCS_CHAT.authority!!, 0) == null) return null
+        val cursor = resolver.query(
+            ContentUris.withAppendedId(RCS_CHAT, contentId),
+            RCS_FINGERPRINT_COLUMNS,
+            null,
+            null,
+            null
+        ) ?: return null
+
+        cursor.use {
+            if (!it.moveToFirst()) return null
+            val record = RcsFingerprintRecord(
+                id = it.nullableLong("_id"),
+                address = it.getString(it.getColumnIndexOrThrow("address")) ?: "",
+                body = it.getString(it.getColumnIndexOrThrow("body")) ?: "",
+                contentType = it.getString(it.getColumnIndexOrThrow("content_type")) ?: "",
+                date = it.nullableLong("date"),
+                dateSent = it.nullableLong("date_sent"),
+                read = it.nullableLong("read"),
+                status = it.nullableLong("status"),
+                threadId = it.nullableLong("thread_id"),
+                type = it.nullableLong("type")
+            )
+            check(!it.moveToNext()) { "chat message id matched more than one row" }
             return record
         }
     }
@@ -475,10 +531,18 @@ class AdbMessagesProvider : ContentProvider() {
         private const val CONVERSATIONS = 3
         private const val SMS_ID = 4
         private const val MMS_ID = 5
+        private const val RCS_ID = 6
 
         private const val APP_INIT_TIMEOUT_MS = 10_000L
 
         private val MMS_PARTS: Uri = Uri.parse("content://mms/part")
+
+        /** Samsung One UI's chat (RCS) messages, in the telephony provider's `im` table. */
+        private val RCS_CHAT: Uri = Uri.parse("content://im/chat")
+
+        private val RCS_FINGERPRINT_COLUMNS = arrayOf(
+            "_id", "thread_id", "address", "body", "content_type", "date", "date_sent", "read", "status", "type"
+        )
 
         private val MESSAGE_COLUMNS = arrayOf(
             "_id", "id", "threadId", "contentId", "address", "body",

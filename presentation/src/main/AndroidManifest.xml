@@ -273,6 +273,8 @@
         <package android:name="org.mistergroup.muzutozvednout" />
         <package android:name="org.mistergroup.shouldianswer" />
         <package android:name="org.mistergroup.shouldianswerpersonal" />
+        <!-- Samsung One UI keeps chat (RCS) messages in the telephony provider's "im" authority; the Binder bridge deletes them there. -->
+        <provider android:authorities="im" />
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
