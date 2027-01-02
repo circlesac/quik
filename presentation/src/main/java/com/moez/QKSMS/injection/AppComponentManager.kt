@@ -19,16 +19,28 @@
 package dev.octoshrimpy.quik.injection
 
 import dev.octoshrimpy.quik.common.QKApplication
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 internal lateinit var appComponent: AppComponent
     private set
 
 internal object AppComponentManager {
 
+    private val initialized = CountDownLatch(1)
+
     fun init(application: QKApplication) {
         appComponent = DaggerAppComponent.builder()
                 .appModule(AppModule(application))
                 .build()
+        initialized.countDown()
     }
+
+    /**
+     * Waits until [init] has built [appComponent]. A binder call into an exported provider can run on
+     * a binder thread before QKApplication.onCreate has called [init], when the call itself started
+     * the process. Returns false if that does not happen within [timeoutMs].
+     */
+    fun awaitInit(timeoutMs: Long): Boolean = initialized.await(timeoutMs, TimeUnit.MILLISECONDS)
 
 }
