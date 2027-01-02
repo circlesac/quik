@@ -32,6 +32,7 @@ import android.os.Build
 import android.os.Process
 import android.provider.Telephony.Mms
 import android.provider.Telephony.Sms
+import dev.octoshrimpy.quik.injection.AppComponentManager
 import dev.octoshrimpy.quik.injection.appComponent
 import dev.octoshrimpy.quik.model.Message
 import dev.octoshrimpy.quik.repository.ConversationRepository
@@ -113,12 +114,18 @@ class AdbMessagesProvider : ContentProvider() {
         return true
     }
 
-    /** Dagger graph isn't ready at provider onCreate (before Application.onCreate); inject lazily. */
+    /**
+     * The Dagger graph isn't ready at provider onCreate (before Application.onCreate), so inject lazily.
+     * A call that cold-starts QUIK can arrive on a binder thread while Application.onCreate is still
+     * running, so wait for the graph. Without the wait the call failed with an exception that cannot
+     * cross processes, and the caller silently got 0 (a delete read as "already gone").
+     */
+    @Synchronized
     private fun ensureReady() {
-        if (!injected) {
-            appComponent.inject(this)
-            injected = true
-        }
+        if (injected) return
+        check(AppComponentManager.awaitInit(APP_INIT_TIMEOUT_MS)) { "QUIK is still starting" }
+        appComponent.inject(this)
+        injected = true
     }
 
     /**
@@ -468,6 +475,8 @@ class AdbMessagesProvider : ContentProvider() {
         private const val CONVERSATIONS = 3
         private const val SMS_ID = 4
         private const val MMS_ID = 5
+
+        private const val APP_INIT_TIMEOUT_MS = 10_000L
 
         private val MMS_PARTS: Uri = Uri.parse("content://mms/part")
 
