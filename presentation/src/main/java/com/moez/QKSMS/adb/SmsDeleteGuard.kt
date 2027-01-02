@@ -10,8 +10,6 @@
  */
 package dev.octoshrimpy.quik.adb
 
-import java.security.MessageDigest
-
 internal data class SmsFingerprintRecord(
     val id: Long?,
     val address: String,
@@ -49,36 +47,6 @@ internal object SmsDeleteGuard {
             append(",\"type\":").appendJsonNumber(record.type)
             append('}')
         }
-        return MessageDigest.getInstance("SHA-256")
-            .digest(canonical.toByteArray(Charsets.UTF_8))
-            .joinToString("") { byte ->
-                (byte.toInt() and 0xff).toString(16).padStart(2, '0')
-            }
-    }
-
-    private fun StringBuilder.appendJsonNumber(value: Long?) {
-        append(value ?: "null")
-    }
-
-    private fun StringBuilder.appendJsonString(value: String) {
-        append('"')
-        value.forEach { character ->
-            when (character) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\b' -> append("\\b")
-                '\u000c' -> append("\\f")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> if (character.code < 0x20) {
-                    append("\\u")
-                    append(character.code.toString(16).padStart(4, '0'))
-                } else {
-                    append(character)
-                }
-            }
-        }
-        append('"')
+        return sha256Hex(canonical)
     }
 }

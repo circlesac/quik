@@ -30,8 +30,10 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Process
+import android.provider.Telephony.Mms
 import android.provider.Telephony.Sms
 import dev.octoshrimpy.quik.injection.appComponent
+import dev.octoshrimpy.quik.model.Message
 import dev.octoshrimpy.quik.repository.ConversationRepository
 import dev.octoshrimpy.quik.repository.MessageRepository
 import timber.log.Timber
@@ -58,6 +60,10 @@ import javax.inject.Inject
  *
  *   # delete one unchanged system SMS by content id and Binder fingerprint
  *   adb shell content delete --uri content://dev.octoshrimpy.quik.adb/sms/137 \
+ *       --where "fingerprint=<full SHA-256>"
+ *
+ *   # delete one unchanged system MMS by content id and Binder fingerprint
+ *   adb shell content delete --uri content://dev.octoshrimpy.quik.adb/mms/2922 \
  *       --where "fingerprint=<full SHA-256>"
  *
  *   # mark the conversation of one system SMS read or unread, by content id
@@ -97,6 +103,7 @@ class AdbMessagesProvider : ContentProvider() {
             addURI(authority, "messages", MESSAGES)
             addURI(authority, "messages/#", MESSAGE_ID)
             addURI(authority, "sms/#", SMS_ID)
+            addURI(authority, "mms/#", MMS_ID)
             addURI(authority, "conversations", CONVERSATIONS)
         }
     }
@@ -232,44 +239,79 @@ class AdbMessagesProvider : ContentProvider() {
         ensureReady()
         enforceCaller()
 
-        require(matcher.match(uri) == SMS_ID) {
-            "delete only supports one guarded system SMS at /sms/{contentId}"
+        val kind = matcher.match(uri)
+        require(kind == SMS_ID || kind == MMS_ID) {
+            "delete only supports one guarded system message at /sms/{contentId} or /mms/{contentId}"
         }
         require(uri.query == null) { "delete query parameters are not supported" }
         val contentId = ContentUris.parseId(uri)
-        require(contentId > 0) { "SMS content id must be positive" }
+        require(contentId > 0) { "message content id must be positive" }
         val expectedFingerprint = SmsDeleteGuard.parseFingerprint(selection, selectionArgs)
 
-        val appContext = requireNotNull(context)
         check(isDefaultSmsApp()) {
             "QUIK must be the default SMS app before deletion"
         }
 
+        return if (kind == SMS_ID) deleteSms(contentId, expectedFingerprint)
+        else deleteMms(contentId, expectedFingerprint)
+    }
+
+    private fun deleteSms(contentId: Long, expectedFingerprint: String): Int {
         val live = readSystemSms(contentId) ?: return 0
-        if (!MessageDigest.isEqual(
-                SmsDeleteGuard.fingerprint(live).toByteArray(Charsets.US_ASCII),
-                expectedFingerprint.toByteArray(Charsets.US_ASCII)
-            )) {
+        if (!sameFingerprint(SmsDeleteGuard.fingerprint(live), expectedFingerprint)) {
             throw SecurityException("SMS changed since it was read")
         }
+        val deleted = deleteVerified(
+            threadId = live.threadId ?: return 0,
+            systemUri = ContentUris.withAppendedId(Sms.CONTENT_URI, contentId),
+            isLocal = { message -> message.isSms() && message.contentId == contentId },
+            systemGone = { readSystemSms(contentId) == null }
+        )
+        if (deleted == 1) Timber.v("adb bridge: deleted one guarded SMS")
+        return deleted
+    }
 
-        val threadId = live.threadId ?: return 0
-        val local = messageRepo.getMessagesSync(threadId)
-            .singleOrNull { message -> message.isSms() && message.contentId == contentId }
-            ?: return 0
+    private fun deleteMms(contentId: Long, expectedFingerprint: String): Int {
+        val live = readSystemMms(contentId) ?: return 0
+        if (!sameFingerprint(MmsDeleteGuard.fingerprint(live), expectedFingerprint)) {
+            throw SecurityException("MMS changed since it was read")
+        }
+        val deleted = deleteVerified(
+            threadId = live.threadId ?: return 0,
+            systemUri = ContentUris.withAppendedId(Mms.CONTENT_URI, contentId),
+            isLocal = { message -> message.isMms() && message.contentId == contentId },
+            systemGone = { readSystemMms(contentId) == null }
+        )
+        if (deleted == 1) Timber.v("adb bridge: deleted one guarded MMS")
+        return deleted
+    }
 
-        val systemUri = ContentUris.withAppendedId(Sms.CONTENT_URI, contentId)
-        if (appContext.contentResolver.delete(systemUri, null, null) != 1) return 0
+    /**
+     * Deletes one system message and QUIK's own copy of it, then checks that both are gone. Returns 0
+     * without deleting when QUIK has no single local copy or the system provider deletes nothing.
+     */
+    private fun deleteVerified(
+        threadId: Long,
+        systemUri: Uri,
+        isLocal: (Message) -> Boolean,
+        systemGone: () -> Boolean
+    ): Int {
+        val local = messageRepo.getMessagesSync(threadId).singleOrNull(isLocal) ?: return 0
+        if (requireNotNull(context).contentResolver.delete(systemUri, null, null) != 1) return 0
 
         messageRepo.deleteMessages(listOf(local.id))
         conversationRepo.updateConversations(listOf(threadId))
 
-        check(readSystemSms(contentId) == null && messageRepo.getMessage(local.id) == null) {
-            "SMS deletion could not be verified"
+        check(systemGone() && messageRepo.getMessage(local.id) == null) {
+            "message deletion could not be verified"
         }
-        Timber.v("adb bridge: deleted one guarded SMS")
         return 1
     }
+
+    private fun sameFingerprint(live: String, expected: String): Boolean = MessageDigest.isEqual(
+        live.toByteArray(Charsets.US_ASCII),
+        expected.toByteArray(Charsets.US_ASCII)
+    )
 
     override fun update(
         uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?
@@ -320,7 +362,7 @@ class AdbMessagesProvider : ContentProvider() {
 
     override fun getType(uri: Uri): String? = when (matcher.match(uri)) {
         MESSAGES, CONVERSATIONS -> "vnd.android.cursor.dir/vnd.$authority.item"
-        MESSAGE_ID, SMS_ID -> "vnd.android.cursor.item/vnd.$authority.item"
+        MESSAGE_ID, SMS_ID, MMS_ID -> "vnd.android.cursor.item/vnd.$authority.item"
         else -> null
     }
 
@@ -351,6 +393,57 @@ class AdbMessagesProvider : ContentProvider() {
         }
     }
 
+    private fun readSystemMms(contentId: Long): MmsFingerprintRecord? {
+        val resolver = requireNotNull(context).contentResolver
+        val row = resolver.query(
+            ContentUris.withAppendedId(Mms.CONTENT_URI, contentId),
+            MMS_FINGERPRINT_COLUMNS,
+            null,
+            null,
+            null
+        ) ?: return null
+
+        val record = row.use {
+            if (!it.moveToFirst()) return null
+            val record = MmsFingerprintRecord(
+                id = it.nullableLong(Mms._ID),
+                date = it.nullableLong(Mms.DATE),
+                dateSent = it.nullableLong(Mms.DATE_SENT),
+                messageId = it.getString(it.getColumnIndexOrThrow(Mms.MESSAGE_ID)) ?: "",
+                messageType = it.nullableLong(Mms.MESSAGE_TYPE),
+                messageBox = it.nullableLong(Mms.MESSAGE_BOX),
+                read = it.nullableLong(Mms.READ),
+                subject = it.getString(it.getColumnIndexOrThrow(Mms.SUBJECT)) ?: "",
+                threadId = it.nullableLong(Mms.THREAD_ID),
+                textParts = emptyList()
+            )
+            check(!it.moveToNext()) { "system MMS id matched more than one row" }
+            record
+        }
+
+        // Binder reads the parts the same way: content://mms/part by message id, in ascending part id.
+        val parts = resolver.query(
+            MMS_PARTS,
+            MMS_PART_COLUMNS,
+            "${Mms.Part.MSG_ID} = ?",
+            arrayOf(contentId.toString()),
+            "${Mms.Part._ID} ASC"
+        ) ?: throw IllegalStateException("system MMS parts could not be read")
+
+        val textParts = parts.use {
+            buildList {
+                while (it.moveToNext()) {
+                    if (it.getString(it.getColumnIndexOrThrow(Mms.Part.CONTENT_TYPE)) != "text/plain") continue
+                    add(MmsTextPart(
+                        id = it.nullableLong(Mms.Part._ID),
+                        text = it.getString(it.getColumnIndexOrThrow(Mms.Part.TEXT)) ?: ""
+                    ))
+                }
+            }
+        }
+        return record.copy(textParts = textParts)
+    }
+
     private fun isDefaultSmsApp(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val appContext = requireNotNull(context)
         appContext.getSystemService(RoleManager::class.java)
@@ -374,6 +467,9 @@ class AdbMessagesProvider : ContentProvider() {
         private const val MESSAGE_ID = 2
         private const val CONVERSATIONS = 3
         private const val SMS_ID = 4
+        private const val MMS_ID = 5
+
+        private val MMS_PARTS: Uri = Uri.parse("content://mms/part")
 
         private val MESSAGE_COLUMNS = arrayOf(
             "_id", "id", "threadId", "contentId", "address", "body",
@@ -388,6 +484,13 @@ class AdbMessagesProvider : ContentProvider() {
             Sms._ID, Sms.THREAD_ID, Sms.ADDRESS, Sms.DATE, Sms.DATE_SENT,
             Sms.TYPE, Sms.READ, Sms.STATUS, Sms.BODY
         )
+
+        private val MMS_FINGERPRINT_COLUMNS = arrayOf(
+            Mms._ID, Mms.THREAD_ID, Mms.DATE, Mms.DATE_SENT, Mms.MESSAGE_ID, Mms.MESSAGE_TYPE,
+            Mms.MESSAGE_BOX, Mms.READ, Mms.SUBJECT
+        )
+
+        private val MMS_PART_COLUMNS = arrayOf(Mms.Part._ID, Mms.Part.CONTENT_TYPE, Mms.Part.TEXT)
     }
 
 }
